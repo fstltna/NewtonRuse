@@ -74,7 +74,9 @@ Build [tntk](https://github.com/ekoeppen/tntk) with `pkg/newt0-fixes.patch` appl
 
 `python3 tests/test_game.py` runs in a simulated Newton. It checks every duel and thousands of moves against a second copy of the rules, plays whole games with the pen, and checks that hidden masks never reach the screen or the computer player. With `-p` it tests the compiled package.
 
-**Not tested yet:** Einstein, a real Newton (including its speed and sound), and building in NTK.
+In Einstein, it has been run and works well.
+
+**Not tested yet:** a real Newton (including its speed and sound), and building in NTK.
 
 ## License
 
