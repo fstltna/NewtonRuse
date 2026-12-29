@@ -1,0 +1,839 @@
+// ---------------------------------------------------------------------
+//  Base (application) view, part 1: the screen and the course of a game.
+//
+//  g        the game, a frame that is saved as it is:
+//    occ      figure on each of the 81 squares, or kNrNobody/kNrFountain.
+//             Square 0 is the left end of Saffron's back row, 80 the right
+//             end of Juniper's.  Figures 0-23 are Saffron's, 24-47 Juniper's
+//    pos      square of each figure, -1 when it has left
+//    kind     its mask, 1 to 10
+//    shown    unmasked for everybody;  peeked: seen by the rivals only
+//    moved    true for figures that have walked
+//    side     house to play;  quiet: turns since the last duel
+//    winner   nil, a house, or 2 for a draw
+//    stage    'arrange, 'play or 'over;  arranging: the house lining up
+//    mode     0 against the Newton (which is Juniper), 1 two players
+//    level    0 to 2;  trail: recent moves, figure * 100 + square left
+//    lastF, lastT   the last move, or nil
+//  gPhase   'arrange, 'play, 'choice (peek or duel?), 'think, 'duel (it is
+//           on show), 'peek (likewise), 'pass (hand over the Newton), 'over
+//  gViewer  house whose masks can be seen; 2 nobody, 3 everybody
+//  gTurned  house at the bottom of the screen
+//  gToken   changes whenever the game goes on; timers from before see that
+//           theirs is out of date and do nothing
+//
+//  A move is one number: from * 200 + to * 2, plus 1 for an Owl's peek.
+// ---------------------------------------------------------------------
+
+DefConst('kNrBase, {
+    viewClass: clView,
+    viewFlags: vApplication + vVisible + vClickable,
+    viewFormat: vfFillWhite + vfFrameBlack + vfPen(2),
+    viewJustify: 0,
+    viewBounds: {left: 0, top: 0, right: 240, bottom: 320},
+    ReorientToScreen: ROM_DefRotateFunc,
+
+    stepChildren: [kNrStatusView, kNrBoardView, kNrTrayView, kNrMessageView,
+                   kNrInfoButton, kNrBtn0, kNrBtn1, kNrBtn2, kNrCloseBox],
+
+    // ---------------- view lifecycle ----------------
+
+    viewSetupFormScript: func()
+    begin
+        local b := GetAppParams();
+        self.nrBase := self;
+        self.views := Clone({});
+        self.viewBounds := RelBounds(b.appAreaLeft, b.appAreaTop,
+                                     b.appAreaWidth, b.appAreaHeight);
+        self.gLayout := nil;
+        self.gFloor := nil;
+        self.gToken := 0;
+        self.gMsg := "";
+        self.gSel := nil;
+        self.gMarks := nil;
+        self.gHint := nil;
+        self.gPanel := nil;
+        self.gThink := nil;
+        self.gViewer := 0;
+        self.gTurned := 0;
+        :InitRules();
+        :LoadPrefs();
+        if not self.g then :NewGame(0, 0);
+        if self.g.mode = 1 then self.gViewer := 2;  // show no secrets yet
+        self.gPhase := 'opening;
+    end,
+
+    // Changing child views while the app is still opening makes the Newton
+    // skip its first full drawing, so that waits until just afterwards.
+    viewSetupDoneScript: func()
+    begin
+        AddDelayedSend(self, 'FirstPaint, [], 50);
+        nil;
+    end,
+
+    FirstPaint: func()
+    begin
+        if not self.views or not self.views.status then return nil;
+        :Resume();
+        :Dirty();
+    end,
+
+    viewDrawScript: func()
+    begin
+        local b := :LocalBox();
+        :DrawShape(MakeRect(b.left, b.top, b.right, b.bottom), kNrFrameStyle);
+    end,
+
+    viewQuitScript: func()
+    begin
+        self.gToken := self.gToken + 1;
+        self.gThink := nil;
+        if self.gTextSlip then self.gTextSlip:Close();
+        if self.gPrefsSlip then self.gPrefsSlip:Close();
+        :SavePrefs();
+        self.views := nil;
+        self.g := nil;
+    end,
+
+    // The floor is 9 squares of 34 dots with the screen upright, and 28
+    // with it sideways, when everything else goes to the right of it.
+    Layout: func()
+    begin
+        local vb, w, h, c, x, y, cw, q, btns;
+        if self.gLayout then return self.gLayout;
+        vb := self.viewBounds;
+        w := vb.right - vb.left;
+        h := vb.bottom - vb.top;
+        btns := Array(3, nil);
+        if w >= 318 and h >= 420 then
+        begin
+            c := 34;
+            x := (w - 310) div 2;
+            q := {cell: c, tiles: 0, trayCols: 10, trayCell: 30, bottomTop: h - 22, infoLeft: 6, btns: btns,
+                  status: RelBounds(4, 4, w - 8, 15),
+                  board: RelBounds(x, 21, 310, 310),
+                  tray: RelBounds((w - 300) div 2, 333, 300, 28),
+                  message: RelBounds(8, 364, w - 16, h - 24 - 364)};
+            for i := 0 to 2 do btns[i] := RelBounds((w - 212) div 2 + i * 72, h - 22, 66, 14);
+        end
+        else
+        begin
+            c := 28;
+            y := Max(2, (h - 256) div 2);
+            x := 4 + 256 + 6;
+            cw := w - x - 6;                        // width of the column beside the floor
+            q := {cell: c, tiles: 22, trayCols: 5, trayCell: cw div 5, bottomTop: h - 22, infoLeft: x, btns: btns,
+                  status: RelBounds(x, 6, cw, 15),
+                  board: RelBounds(4, y, 256, 256),
+                  tray: RelBounds(x, 25, cw div 5 * 5, 58),
+                  message: RelBounds(x, 88, cw, h - 46 - 88)};
+            for i := 0 to 2 do btns[i] := RelBounds(x + i * (cw div 3), h - 42, cw div 3 - 6, 14);
+        end;
+        self.gLayout := q;
+        return q;
+    end,
+
+    // ---------------- drawing ----------------
+
+    DrawCanvas: func(v, key)
+    begin
+        if not self.g then return nil;
+        if key = 'board then :DrawBoard(v) else :DrawTray(v);
+        nil;
+    end,
+
+    // left and top edge of a square; the floor turns for Juniper
+    SquareX: func(sq)
+    begin
+        local c := sq mod 9;
+        if self.gTurned = 1 then c := 8 - c;
+        return 2 + c * :Layout().cell;
+    end,
+
+    SquareY: func(sq)
+    begin
+        local r := 8 - sq div 9;
+        if self.gTurned = 1 then r := 8 - r;
+        return 2 + r * :Layout().cell;
+    end,
+
+    // The empty floor looks the same from both ends, so its shapes are made once
+    Floor: func()
+    begin
+        local c := :Layout().cell;
+        local dark := Array(0, nil);
+        local lit := Array(0, nil);
+        local stars := Array(0, nil);
+        local pools := Array(0, nil);
+        local drops := Array(0, nil);
+        local x, y, m;
+        if self.gFloor then return self.gFloor;
+        for sq := 0 to 80 do
+        begin
+            x := 2 + (sq mod 9) * c;
+            y := 2 + (sq div 9) * c;
+            m := c div 2;
+            if self.spot[sq] = 1 then
+            begin
+                AddArraySlot(lit, MakeRect(x, y, x + c, y + c));
+                AddArraySlot(stars, :Star(x + m, y + m, m - 5));
+            end
+            else if sq = 38 or sq = 42 then
+            begin
+                AddArraySlot(pools, MakeOval(x + 2, y + 5, x + c - 2, y + c - 1));
+                AddArraySlot(drops, MakeOval(x + m - 6, y + m - 1, x + m + 6, y + m + 7));
+                AddArraySlot(drops, MakeRect(x + m - 2, y + m - 7, x + m + 2, y + m + 4));
+                AddArraySlot(drops, MakeOval(x + m - 9, y + m - 12, x + m + 9, y + m - 4));
+            end
+            else if sq mod 2 = 0 then AddArraySlot(dark, MakeRect(x, y, x + c, y + c));
+        end;
+        m := 9 * c + 2;
+        self.gFloor := [dark, lit, stars, pools, drops,
+                        [MakeLine(2, 2 + 3 * c, m, 2 + 3 * c), MakeLine(2, 2 + 6 * c, m, 2 + 6 * c)]];
+        return self.gFloor;
+    end,
+
+    Star: func(x, y, r)
+    begin
+        local s := r div 4;
+        return MakePolygon([x, y - r, x + s, y - s, x + r, y, x + s, y + s, x, y + r, x - s, y + s, x - r, y, x - s, y - s, x, y - r]);
+    end,
+
+    Visible: func(id)
+    begin
+        if self.gViewer = 3 or self.g.shown[id] then return true;
+        if self.gViewer = 2 then return nil;
+        return :Knows(self.gViewer, id);
+    end,
+
+    DrawBoard: func(v)
+    begin
+        local q := :Layout();
+        local c := q.cell;
+        local g := self.g;
+        local w := 9 * c + 4;
+        local f := :Floor();
+        local first := q.tiles;
+        local x, y, id, n, own;
+        v:DrawShape(MakeRect(0, 0, w, w), kNrFrameStyle);
+        v:DrawShape(f[0], kNrDarkStyle);
+        v:DrawShape(f[1], kNrStageStyle);
+        v:DrawShape(f[2], kNrLightStyle);
+        v:DrawShape(f[3], kNrPoolStyle);
+        v:DrawShape(f[4], kNrWhiteStyle);
+        v:DrawShape(f[5], kNrLineStyle);
+        for sq := 0 to 80 do
+        begin
+            id := g.occ[sq];
+            if id >= 0 then
+            begin
+                x := :SquareX(sq);
+                y := :SquareY(sq);
+                n := first;
+                own := self.gViewer = id div 24;
+                if own then n := n + g.kind[id]
+                else if :Visible(id) then n := n + g.kind[id];
+                if id >= 24 then n := n + 11;
+                v:CopyBits(kNrPics[n], x + 1, y + 1, 0);
+                // a star in the corner: in a spotlight
+                if self.spot[sq] = 1 then
+                begin
+                    v:DrawShape(MakeRect(x + 1, y + c - 12, x + 12, y + c - 1), kNrBlackStyle);
+                    v:DrawShape(:Star(x + 6, y + c - 7, 4), kNrLightStyle);
+                end;
+                // an eye: the rivals know this one of yours
+                if own then if g.shown[id] or g.peeked[id] then
+                begin
+                    v:DrawShape(MakeOval(x + 1, y + 1, x + 15, y + 10), kNrWhiteStyle);
+                    v:DrawShape(MakeOval(x + 6, y + 3, x + 10, y + 8), kNrBlackStyle);
+                end;
+            end;
+        end;
+        if self.gPhase = 'arrange then :Ring(v, self.gSel)
+        else
+        begin
+            if g.lastF then
+            begin
+                :Frame(v, g.lastF, kNrLastStyle);
+                :Frame(v, g.lastT, kNrLastStyle);
+            end;
+            if self.gHint then
+            begin
+                :Ring(v, self.gHint div 200);
+                :Ring(v, self.gHint mod 200 div 2);
+            end;
+            if self.gSel then :Ring(v, self.gSel);
+            if self.gMarks then foreach m in self.gMarks do
+                if g.occ[m mod 200 div 2] >= 0 then :Ring(v, m mod 200 div 2)
+                else
+                begin
+                    x := :SquareX(m mod 200 div 2) + c div 2;
+                    y := :SquareY(m mod 200 div 2) + c div 2;
+                    v:DrawShape(MakeOval(x - 7, y - 7, x + 7, y + 7), kNrWhiteStyle);
+                    v:DrawShape(MakeOval(x - 5, y - 5, x + 5, y + 5), kNrBlackStyle);
+                end;
+        end;
+        if self.gPanel then :DrawPanel(v, w);
+        nil;
+    end,
+
+    Frame: func(v, sq, style)
+    begin
+        local c := :Layout().cell;
+        local x := :SquareX(sq);
+        local y := :SquareY(sq);
+        v:DrawShape(MakeRect(x, y, x + c, y + c), style);
+        nil;
+    end,
+
+    // black with white inside, to be seen on both houses
+    Ring: func(v, sq)
+    begin
+        local c := :Layout().cell;
+        local x, y;
+        if not sq then return nil;
+        x := :SquareX(sq);
+        y := :SquareY(sq);
+        v:DrawShape(MakeRect(x, y, x + c, y + c), kNrRingStyle);
+        v:DrawShape(MakeRect(x + 3, y + 3, x + c - 3, y + c - 3), kNrInnerStyle);
+        nil;
+    end,
+
+    // The duel, or what a peek showed, in the middle of the floor.
+    // gPanel: pictures, and for each whether it has to leave
+    DrawPanel: func(v, w)
+    begin
+        local p := self.gPanel;
+        local n := Length(p.pics);
+        local pw := 24 + n * 46;
+        local x := (w - pw) div 2;
+        local y := w div 2 - 32;
+        local px;
+        v:DrawShape(MakeRect(x - 4, y - 4, x + pw + 4, y + 68), kNrBlackStyle);
+        v:DrawShape(MakeRect(x - 2, y - 2, x + pw + 2, y + 66), kNrLightStyle);
+        v:DrawShape(MakeRect(x + 1, y + 1, x + pw - 1, y + 63), kNrThinStyle);
+        for i := 0 to n - 1 do
+        begin
+            px := x + 19 + i * 46;
+            v:CopyBits(kNrPics[p.pics[i]], px, y + 16, 0);
+            if p.out[i] then v:DrawShape(MakeLine(px - 5, y + 53, px + 36, y + 11), kNrRingStyle);
+        end;
+        nil;
+    end,
+
+    // How many of each rival mask are still about
+    DrawTray: func(v)
+    begin
+        local q := :Layout();
+        local cw := q.trayCell;
+        local rival := 1 - self.gTurned;
+        local x, y, n, all, dot;
+        for k := 1 to 10 do
+        begin
+            x := (k - 1) mod q.trayCols * cw;
+            y := (k - 1) div q.trayCols * 30;
+            v:CopyBits(kNrPics[43 + k], x + (cw - 20) div 2, y, 0);
+            n := :Count(rival, k);
+            all := kNrCounts[k];
+            for i := 0 to all - 1 do
+            begin
+                dot := x + (cw - all * 6) div 2 + i * 6;
+                if i < n then v:DrawShape(MakeOval(dot, y + 22, dot + 5, y + 27), kNrBlackStyle)
+                else v:DrawShape(MakeOval(dot, y + 22, dot + 5, y + 27), kNrThinStyle);
+            end;
+        end;
+        nil;
+    end,
+
+    Count: func(house, k)
+    begin
+        local n := 0;
+        for id := house * 24 to house * 24 + 23 do
+            if self.g.pos[id] >= 0 and self.g.kind[id] = k then n := n + 1;
+        return n;
+    end,
+
+    Paint: func()
+    begin
+        if not self.views or not self.views.board then return nil;
+        self.views.board:Dirty();
+        self.views.tray:Dirty();
+        :UpdateUI();
+        nil;
+    end,
+
+    Sound: func(snd)
+    begin
+        if self.gSoundOff then return nil;
+        try PlaySound(snd); onexception |evt.ex| do nil;
+        nil;
+    end,
+
+    // ---------------- status, messages, buttons ----------------
+
+    Say: func(m)
+    begin
+        self.gMsg := m;
+        :UpdateUI();
+        nil;
+    end,
+
+    // "Wolf (5)"
+    Title: func(k)
+    begin
+        if k <= kNrLion then return kNrMasks[k] && "(" & k & ")";
+        return kNrMasks[k] & "";
+    end,
+
+    StatusText: func()
+    begin
+        local g := self.g;
+        local p := self.gPhase;
+        if p = 'arrange then
+            if g.mode = 1 then return "House" && kNrHouses[g.arranging] & ": line up"
+            else return "Line up your figures";
+        if p = 'pass then return "Hand the Newton to" && kNrHouses[self.gTurned];
+        if p = 'over then
+        begin
+            if g.winner = 2 then return "Nobody wins";
+            if g.mode = 1 then return "House" && kNrHouses[g.winner] && "wins!";
+            if g.winner = 0 then return "You win!";
+            return "The Newton wins";
+        end;
+        if p = 'think then
+            if self.gThink and self.gThink.hint then return "Looking for a hint..."
+            else return kNrLevels[g.level] & ": thinking...";
+        if p = 'duel then return "A duel!";
+        if p = 'peek then return "Behind the mask";
+        if p = 'choice then return "Peek or duel?";
+        if g.mode = 1 then return "House" && kNrHouses[g.side] && "to move";
+        return "Your turn";
+    end,
+
+    UpdateUI: func()
+    begin
+        local p := self.gPhase;
+        local l := nil;
+        local r := nil;
+        if not self.views or not self.views.right then return nil;
+        SetValue(self.views.status, 'text, :StatusText());
+        SetValue(self.views.message, 'text, self.gMsg & "");
+        if p = 'arrange then
+        begin
+            l := "Shuffle";
+            r := "Start";
+            if self.g.mode = 1 then r := "Ready";
+        end;
+        if p = 'play then l := "Hint";
+        if p = 'choice then
+        begin
+            l := "Peek";
+            r := "Duel";
+        end;
+        if p = 'duel or p = 'peek or p = 'pass then r := "Go on";
+        :SetButton(self.views.left, l);
+        :SetButton(self.views.right, r);
+        nil;
+    end,
+
+    SetButton: func(b, t)
+    begin
+        if t then
+        begin
+            SetValue(b, 'text, t);
+            b:Show();
+        end
+        else b:Hide();
+        nil;
+    end,
+
+    Command: func(cmd, button)
+    begin
+        local gb, items;
+        local p := self.gPhase;
+        if not self.g then return nil;
+        if cmd = 'newGame then
+        begin
+            items := Array(0, nil);
+            foreach t in kNrGames do AddArraySlot(items, t);
+            gb := button:GlobalBox();
+            DoPopup(items, gb.left, Max(0, gb.top - 14 * Length(items)), self);
+        end;
+        if cmd = 'left then
+        begin
+            if p = 'arrange then
+            begin
+                self.gSel := nil;
+                :PlaceRandom(self.g.arranging);
+                :Sound(kNrStepSnd);
+                :Paint();
+            end;
+            if p = 'play then :StartThinking(1, true);
+            if p = 'choice then :Play(self.gChoice + 1);
+        end;
+        if cmd = 'right then
+        begin
+            if p = 'arrange then :Ready();
+            if p = 'choice then :Play(self.gChoice);
+            if p = 'duel or p = 'peek or p = 'pass then :GoOn();
+        end;
+        nil;
+    end,
+
+    pickActionScript: func(index)
+    begin
+        if not self.views then return nil;
+        if index = 3 then :NewGame(1, 0) else :NewGame(0, index);
+        :Resume();
+        nil;
+    end,
+
+    pickCancelledScript: func() nil,
+
+    // ---------------- the course of a game ----------------
+
+    // It changes no views, so it can be used while the application opens.
+    NewGame: func(mode, level)
+    begin
+        :ClearFloor();
+        self.g.mode := mode;
+        self.g.level := level;
+        self.gMsg := "Tap two places to swap them, then tap Start.";
+        if mode = 1 then self.gMsg := "Tap two places to swap them, then tap Ready. Juniper, look away!";
+        if mode = 0 then
+        begin
+            :PlaceRandom(1);
+            if not :PlaceFrom(0, self.gLineup) then :PlaceRandom(0);
+            // the houses take turns to go first
+            self.g.side := self.gFirst;
+        end
+        else :PlaceRandom(0);
+        nil;
+    end,
+
+    // Go on from whatever state the game is in: after a move, after
+    // starting a game and after opening the application
+    Resume: func()
+    begin
+        local g := self.g;
+        self.gToken := self.gToken + 1;
+        self.gThink := nil;
+        self.gPanel := nil;
+        :Unselect();
+        if g.stage = 'arrange then
+        begin
+            self.gPhase := 'arrange;
+            self.gViewer := g.arranging;
+            self.gTurned := g.arranging;
+            if g.arranging = 1 and not g.ready then :Pass();
+        end
+        else if g.stage = 'over then
+        begin
+            self.gPhase := 'over;
+            self.gViewer := 3;
+            if g.mode = 0 then self.gTurned := 0;
+        end
+        else if g.mode = 1 then
+        begin
+            self.gTurned := g.side;
+            :Pass();
+        end
+        else
+        begin
+            self.gViewer := 0;
+            self.gTurned := 0;
+            self.gPhase := 'play;
+            if g.side = 1 then return :StartThinking(g.level, nil);
+        end;
+        :Paint();
+        nil;
+    end,
+
+    // nothing secret on the screen until the other player is ready
+    Pass: func()
+    begin
+        self.gPhase := 'pass;
+        self.gViewer := 2;
+        nil;
+    end,
+
+    Unselect: func()
+    begin
+        self.gSel := nil;
+        self.gMarks := nil;
+        self.gHint := nil;
+        nil;
+    end,
+
+    // "Start" or "Ready"
+    Ready: func()
+    begin
+        local g := self.g;
+        if g.mode = 0 then self.gLineup := :LineupOf(0);
+        if g.mode = 1 and g.arranging = 0 then
+        begin
+            g.arranging := 1;
+            g.ready := nil;
+            :PlaceRandom(1);
+            self.gMsg := "House Juniper lines up next. Tap Go on when only Juniper is looking.";
+        end
+        else
+        begin
+            g.stage := 'play;
+            self.gMsg := "The music starts.";
+            if g.mode = 1 then self.gMsg := "The music starts. House Saffron goes first.";
+        end;
+        :Sound(kNrStepSnd);
+        :Resume();
+        nil;
+    end,
+
+    // the player has seen enough
+    GoOn: func()
+    begin
+        local g := self.g;
+        if self.gPhase = 'pass then
+        begin
+            if g.stage = 'arrange then
+            begin
+                g.ready := true;
+                self.gMsg := "Tap two places to swap them, then tap Ready. Saffron, look away!";
+                return :Resume();
+            end;
+            self.gViewer := g.side;
+            self.gPhase := 'play;
+            return :Paint();
+        end;
+        if self.gPhase = 'duel or self.gPhase = 'peek then :Resume();
+        nil;
+    end,
+
+    DuelDone: func(token)
+    begin
+        if token <> self.gToken or not self.views then return nil;
+        :GoOn();
+    end,
+
+    // Make a move: for the player, a friend or the Newton.  The game itself
+    // is up to date at once; what follows is only for show.
+    Play: func(m)
+    begin
+        local g := self.g;
+        local f := m div 200;
+        local t := m mod 200 div 2;
+        local id := g.occ[f];
+        local foe := g.occ[t];
+        local mine := g.mode = 1 or g.side = 0;
+        local house := g.side;
+        local kd, res, pics;
+        :Unselect();
+        self.gThink := nil;
+        self.gToken := self.gToken + 1;
+        self.gMsg := "";
+        if foe >= 0 then kd := g.kind[foe];
+        if m mod 2 = 1 then
+        begin
+            :ApplyPeek(f, t);
+            :Sound(kNrPeekSnd);
+            if not mine then
+            begin
+                self.gMsg := "The Newton's Owl has peeked behind the mask of your" && :Title(kd) & ".";
+                return :Resume();
+            end;
+            self.gMsg := "It is" && :WithArticle(kd) & "." && kNrAbout[kd];
+            self.gPanel := {pics: [foe div 24 * 11 + kd], out: [nil]};
+            self.gPhase := 'peek;
+            return :Paint();
+        end;
+        res := :ApplyMove(f, t);
+        if foe < 0 then
+        begin
+            :Sound(kNrStepSnd);
+            if g.winner then return :Finished();
+            return :Resume();
+        end;
+        self.gMsg := :Report(house, g.kind[id], kd, res, self.spot[f], self.spot[t]);
+        self.gPanel := {pics: [house * 11 + g.kind[id], (1 - house) * 11 + kd], out: [res < 2, res > 0]};
+        self.gPhase := 'duel;
+        if kd = kNrTrap then :Sound(kNrTrapSnd) else :Sound(kNrDuelSnd);
+        if g.winner then return :Finished();
+        :Paint();
+        AddDelayedSend(self, 'DuelDone, [self.gToken], 3500);
+        nil;
+    end,
+
+    WithArticle: func(k)
+    begin
+        if k = kNrOwl then return "an" && :Title(k);
+        if k = kNrBox then return "the music box";
+        return "a" && :Title(k);
+    end,
+
+    // "Wolf (5+1)" in a spotlight
+    LitTitle: func(k, lit)
+    begin
+        if lit = 1 and k <= kNrLion then return kNrMasks[k] && "(" & k & "+1)";
+        return :Title(k);
+    end,
+
+    Report: func(house, ka, kd, res, la, ld)
+    begin
+        local a := kNrHouses[house] & "'s" && :LitTitle(ka, la);
+        local d := :LitTitle(kd, ld);
+        if self.g.mode = 0 then
+            if house = 0 then a := "Your" && :LitTitle(ka, la)
+            else
+            begin
+                a := "The Newton's" && :LitTitle(ka, la);
+                d := "your" && d;
+            end;
+        if kd = kNrBox then return a && "finds the music box!";
+        if kd = kNrTrap then
+            if res = 2 then return a && "shuts a trapdoor."
+            else return a && "falls through a trapdoor.";
+        if res = 1 then return a && "and" && d && "both leave.";
+        if ka = kNrFox and res = 2 and kd >= kNrBear then return a && "outwits" && d & "!";
+        if kd = kNrFox and res = 0 and ka >= kNrBear then return a && "is outwitted by" && d & "!";
+        if res = 2 then return a && "beats" && d & ".";
+        return a && "loses to" && d & ".";
+    end,
+
+    // the game has just ended; a last duel stays on the floor's edge as text
+    Finished: func()
+    begin
+        local g := self.g;
+        local n := g.level * 2;
+        local t := self.gMsg;
+        if g.why then t := t && g.why;
+        if g.mode = 0 then
+        begin
+            self.gFirst := 1 - self.gFirst;
+            if g.winner = 0 then self.gScore[n] := self.gScore[n] + 1;
+            if g.winner = 1 then self.gScore[n + 1] := self.gScore[n + 1] + 1;
+            t := t && kNrLevels[g.level] & ": you have won" && self.gScore[n] && "and lost" && self.gScore[n + 1] & ".";
+        end;
+        self.gMsg := t && "Tap New to play again.";
+        if g.winner = 2 or (g.mode = 0 and g.winner = 1) then :Sound(kNrLoseSnd) else :Sound(kNrWinSnd);
+        :SavePrefs();
+        :Resume();
+        nil;
+    end,
+
+    // ---------------- the pen ----------------
+
+    CanvasTap: func(key, x, y)
+    begin
+        local q := :Layout();
+        local c, r;
+        if not self.g or not self.views then return nil;
+        if key = 'tray then
+        begin
+            c := x div q.trayCell + y div 30 * q.trayCols + 1;
+            if x >= 0 and y >= 0 and c >= 1 and c <= 10 and self.gPhase <> 'think then :Describe("", c);
+            return nil;
+        end;
+        if self.gPhase = 'duel or self.gPhase = 'peek or self.gPhase = 'pass then return :GoOn();
+        if x < 2 or y < 2 then return nil;
+        c := (x - 2) div q.cell;
+        r := (y - 2) div q.cell;
+        if c > 8 or r > 8 then return nil;
+        r := 8 - r;
+        if self.gTurned = 1 then
+        begin
+            c := 8 - c;
+            r := 8 - r;
+        end;
+        :Tap(r * 9 + c);
+        nil;
+    end,
+
+    Describe: func(who, k) :Say(who & :Title(k) & "." && kNrAbout[k]),
+
+    Tap: func(sq)
+    begin
+        if self.gPhase = 'arrange then return :TapArrange(sq);
+        if self.gPhase = 'play or self.gPhase = 'choice then return :TapPlay(sq);
+        if self.gPhase = 'over and self.g.occ[sq] >= 0 then :Describe("", self.g.kind[self.g.occ[sq]]);
+        nil;
+    end,
+
+    TapArrange: func(sq)
+    begin
+        local g := self.g;
+        local a := self.gSel;
+        local id;
+        if sq div 27 <> g.arranging * 2 then return nil;
+        if not a then
+        begin
+            self.gSel := sq;
+            if g.occ[sq] >= 0 then self.gMsg := :Title(g.kind[g.occ[sq]]) & "." && kNrAbout[g.kind[g.occ[sq]]]
+            else self.gMsg := "An empty place.";
+            self.gMsg := self.gMsg && "Tap the place to swap it with.";
+        end
+        else
+        begin
+            id := g.occ[a];
+            g.occ[a] := g.occ[sq];
+            g.occ[sq] := id;
+            if g.occ[a] >= 0 then g.pos[g.occ[a]] := a;
+            if g.occ[sq] >= 0 then g.pos[g.occ[sq]] := sq;
+            self.gSel := nil;
+            self.gMsg := "Tap two places to swap them, then tap Start.";
+            if g.mode = 1 then self.gMsg := "Tap two places to swap them, then tap Ready.";
+            :Sound(kNrStepSnd);
+        end;
+        :Paint();
+        nil;
+    end,
+
+    TapPlay: func(sq)
+    begin
+        local g := self.g;
+        local id := g.occ[sq];
+        local move := nil;
+        local peek := nil;
+        self.gPhase := 'play;
+        self.gHint := nil;
+        if self.gMarks then foreach m in self.gMarks do
+            if m mod 200 div 2 = sq then
+                if m mod 2 = 1 then peek := m else move := m;
+        if peek then
+        begin
+            // the Owl may look first
+            self.gChoice := move;
+            self.gPhase := 'choice;
+            self.gMsg := "Peek behind this mask, or duel? A peek unmasks your Owl.";
+            return :Paint();
+        end;
+        if move then return :Play(move);
+        if self.gSel = sq then
+        begin
+            :Unselect();
+            self.gMsg := "";
+            return :Paint();
+        end;
+        :Unselect();
+        if id < 0 then
+        begin
+            self.gMsg := "";
+            if self.spot[sq] = 1 then self.gMsg := "A spotlight. Whoever stands here counts one stronger.";
+            if id = kNrFountain then self.gMsg := "A fountain. Nobody can enter it.";
+            return :Paint();
+        end;
+        if id div 24 <> g.side then
+        begin
+            if :Visible(id) then self.gMsg := "A rival:" && :Title(g.kind[id]) & "." && kNrAbout[g.kind[id]]
+            else if g.moved[id] then self.gMsg := "A stranger. It has moved, so it is no trapdoor or music box."
+            else self.gMsg := "A stranger. It has never moved.";
+            return :Paint();
+        end;
+        self.gSel := sq;
+        self.gMarks := Array(0, nil);
+        foreach m in :ListLegal(g.side) do
+            if m div 200 = sq then AddArraySlot(self.gMarks, m);
+        self.gMsg := :Title(g.kind[id]) & "." && kNrAbout[g.kind[id]];
+        if Length(self.gMarks) = 0 and g.kind[id] <= kNrLion then self.gMsg := self.gMsg && "It has nowhere to go.";
+        :Paint();
+        nil;
+    end,
+

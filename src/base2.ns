@@ -1,0 +1,871 @@
+    // =================================================================
+    //  Part 2: the rules, and the computer player
+    // =================================================================
+
+    InitRules: func()
+    begin
+        local c, r, n, o;
+        self.near := Array(81, nil);                // the squares beside each one
+        self.over := Array(81, nil);                // and those behind them, or nil
+        self.spot := Array(81, 0);
+        self.colOf := Array(81, 0);
+        self.rowOf := Array(81, 0);
+        self.spot[36] := 1;
+        self.spot[40] := 1;
+        self.spot[44] := 1;
+        for sq := 0 to 80 do
+        begin
+            c := sq mod 9;
+            r := sq div 9;
+            self.colOf[sq] := c;
+            self.rowOf[sq] := r;
+            n := Array(0, nil);
+            o := Array(0, nil);
+            if r < 8 then
+            begin
+                AddArraySlot(n, sq + 9);
+                if r < 7 then AddArraySlot(o, sq + 18) else AddArraySlot(o, nil);
+            end;
+            if c < 8 then
+            begin
+                AddArraySlot(n, sq + 1);
+                if c < 7 then AddArraySlot(o, sq + 2) else AddArraySlot(o, nil);
+            end;
+            if r > 0 then
+            begin
+                AddArraySlot(n, sq - 9);
+                if r > 1 then AddArraySlot(o, sq - 18) else AddArraySlot(o, nil);
+            end;
+            if c > 0 then
+            begin
+                AddArraySlot(n, sq - 1);
+                if c > 1 then AddArraySlot(o, sq - 2) else AddArraySlot(o, nil);
+            end;
+            self.near[sq] := n;
+            self.over[sq] := o;
+        end;
+        nil;
+    end,
+
+    ClearFloor: func()
+    begin
+        local g := Clone({occ: nil, pos: nil, kind: nil, shown: nil, peeked: nil, moved: nil,
+                          side: 0, quiet: 0, winner: nil, why: nil, stage: 'arrange, arranging: 0,
+                          ready: nil, mode: 0, level: 0, trail: nil, lastF: nil, lastT: nil});
+        local id := 0;
+        g.occ := Array(81, kNrNobody);
+        g.occ[38] := kNrFountain;
+        g.occ[42] := kNrFountain;
+        g.pos := Array(48, -1);
+        g.kind := Array(48, 0);
+        g.shown := Array(48, nil);
+        g.peeked := Array(48, nil);
+        g.moved := Array(48, nil);
+        g.trail := Array(0, nil);
+        for house := 0 to 1 do
+            for k := 1 to 10 do
+                for i := 1 to kNrCounts[k] do
+                begin
+                    g.kind[id] := k;
+                    id := id + 1;
+                end;
+        self.g := g;
+        nil;
+    end,
+
+    // The result of a duel for the challenger: 0 loses, 1 both leave, 2
+    // wins.  la and ld are 1 in a spotlight, which never matters between a
+    // Fox and a Lion or Bear.
+    Outcome: func(ka, kd, la, ld)
+    begin
+        if kd >= kNrTrap then
+        begin
+            if kd = kNrBox or ka = kNrHare then return 2;
+            return 1;
+        end;
+        if ka = kNrFox and kd >= kNrBear then return 2;
+        if kd = kNrFox and ka >= kNrBear then return 0;
+        ka := ka + la - kd - ld;
+        if ka > 0 then return 2;
+        if ka < 0 then return 0;
+        return 1;
+    end,
+
+    // does a house know what is behind a mask?
+    Knows: func(house, id) self.g.shown[id] or self.g.peeked[id] or id div 24 = house,
+
+    // a place in the home rows, counted from the house's back row
+    SlotSquare: func(house, slot)
+    begin
+        if house = 0 then return slot;
+        return 80 - slot;
+    end,
+
+    LineupOf: func(house)
+    begin
+        local plan := Array(27, 0);
+        local id;
+        for slot := 0 to 26 do
+        begin
+            id := self.g.occ[:SlotSquare(house, slot)];
+            if id >= 0 then plan[slot] := self.g.kind[id];
+        end;
+        return plan;
+    end,
+
+    // Put a house in its home rows.  plan has a mask for each place, 0 for
+    // an empty one.
+    Place: func(house, plan)
+    begin
+        local g := self.g;
+        local next := Array(11, 0);
+        local id := house * 24;
+        local sq, k;
+        for i := 1 to 10 do
+        begin
+            next[i] := id;
+            id := id + kNrCounts[i];
+        end;
+        for slot := 0 to 26 do
+        begin
+            sq := :SlotSquare(house, slot);
+            k := plan[slot];
+            g.occ[sq] := kNrNobody;
+            if k > 0 then
+            begin
+                g.occ[sq] := next[k];
+                g.pos[next[k]] := sq;
+                next[k] := next[k] + 1;
+            end;
+        end;
+        nil;
+    end,
+
+    // a remembered lineup; nil when there is none or it is not a proper one
+    PlaceFrom: func(house, plan)
+    begin
+        local used := Array(11, 0);
+        if not plan or Length(plan) <> 27 then return nil;
+        foreach k in plan do used[k] := used[k] + 1;
+        for k := 1 to 10 do if used[k] <> kNrCounts[k] then return nil;
+        :Place(house, plan);
+        return true;
+    end,
+
+    // A random lineup that makes some sense: the music box at the back with
+    // trapdoors beside it, light figures in front, a few gaps to move in
+    PlaceRandom: func(house)
+    begin
+        local plan := Array(27, -1);
+        local traps := 0;
+        local list := Array(0, nil);
+        local at := 0;
+        local box := Random(0, 8);
+        local s, many, key, j, free, i;
+        if Random(0, 5) = 0 then box := box + 9;
+        plan[box] := kNrBox;
+        if Random(0, 3) > 0 then
+        begin
+            plan[box + 9] := kNrTrap;
+            traps := traps + 1;
+        end;
+        if box mod 9 > 0 and Random(0, 2) > 0 then
+        begin
+            plan[box - 1] := kNrTrap;
+            traps := traps + 1;
+        end;
+        if box mod 9 < 8 and Random(0, 2) > 0 then
+        begin
+            plan[box + 1] := kNrTrap;
+            traps := traps + 1;
+        end;
+        while traps < 4 do
+        begin
+            s := Random(0, 26);
+            if plan[s] = -1 and (s < 18 or Random(0, 3) = 0) then
+            begin
+                plan[s] := kNrTrap;
+                traps := traps + 1;
+            end;
+        end;
+        // the others and three gaps, as wish * 10 + mask, the front first
+        for k := 0 to kNrLion do
+        begin
+            many := kNrCounts[k];
+            if k = 0 then many := 3;
+            for n := 1 to many do
+            begin
+                key := (kNrWish[k] + Random(0, 11)) * 10 + k;
+                j := Length(list);
+                AddArraySlot(list, key);
+                while j > 0 and list[Max(j - 1, 0)] < key do
+                begin
+                    list[j] := list[j - 1];
+                    j := j - 1;
+                end;
+                list[j] := key;
+            end;
+        end;
+        // row by row, each in random order
+        for r := 2 to 0 by -1 do
+        begin
+            free := Array(0, nil);
+            for c := 0 to 8 do if plan[r * 9 + c] = -1 then AddArraySlot(free, r * 9 + c);
+            many := Length(free);
+            while many > 0 do
+            begin
+                i := Random(0, many - 1);
+                plan[free[i]] := list[at] mod 10;
+                at := at + 1;
+                many := many - 1;
+                free[i] := free[many];
+            end;
+        end;
+        :Place(house, plan);
+        nil;
+    end,
+
+    // every legal move of a house
+    ListLegal: func(house)
+    begin
+        local g := self.g;
+        local list := Array(0, nil);
+        local f, k, t, who, there, ns, os;
+        for id := house * 24 to house * 24 + 23 do
+        begin
+            f := g.pos[id];
+            k := g.kind[id];
+            if f >= 0 and k <= kNrLion then
+            begin
+                ns := self.near[f];
+                os := self.over[f];
+                for j := 0 to Length(ns) - 1 do
+                begin
+                    t := ns[j];
+                    who := g.occ[t];
+                    if who = kNrNobody then AddArraySlot(list, f * 200 + t * 2)
+                    else
+                    begin
+                        if who >= 0 then if who div 24 <> house then
+                        begin
+                            AddArraySlot(list, f * 200 + t * 2);
+                            if k = kNrOwl then if not :Knows(house, who) then AddArraySlot(list, f * 200 + t * 2 + 1);
+                        end;
+                        if k = kNrHare then if os[j] then
+                        begin
+                            there := g.occ[os[j]];
+                            if there = kNrNobody then AddArraySlot(list, f * 200 + os[j] * 2)
+                            else if there >= 0 then if there div 24 <> house then AddArraySlot(list, f * 200 + os[j] * 2);
+                        end;
+                    end;
+                end;
+            end;
+        end;
+        return list;
+    end,
+
+    HasDancers: func(house)
+    begin
+        for id := house * 24 to house * 24 + 23 do
+            if self.g.pos[id] >= 0 and self.g.kind[id] <= kNrLion then return true;
+        return nil;
+    end,
+
+    Leave: func(id)
+    begin
+        local g := self.g;
+        if g.occ[g.pos[id]] = id then g.occ[g.pos[id]] := kNrNobody;
+        g.pos[id] := -1;
+        nil;
+    end,
+
+    Remember: func(f, t)
+    begin
+        local g := self.g;
+        AddArraySlot(g.trail, g.occ[f] * 100 + f);
+        if Length(g.trail) > 12 then ArrayRemoveCount(g.trail, 0, 1);
+        g.lastF := f;
+        g.lastT := t;
+        nil;
+    end,
+
+    Distance: func(a, z) Abs(a mod 9 - z mod 9) + Abs(a div 9 - z div 9),
+
+    // Changes the game, and returns the result of a duel (nil for a step)
+    ApplyMove: func(f, t)
+    begin
+        local g := self.g;
+        local id := g.occ[f];
+        local foe := g.occ[t];
+        local res := nil;
+        :Remember(f, t);
+        if :Distance(f, t) = 2 then g.shown[id] := true;
+        g.moved[id] := true;
+        if foe >= 0 then
+        begin
+            res := :Outcome(g.kind[id], g.kind[foe], self.spot[f], self.spot[t]);
+            g.shown[id] := true;
+            g.shown[foe] := true;
+            g.quiet := -1;
+            if res > 0 then :Leave(foe);
+            if res < 2 then :Leave(id);
+        end;
+        if foe < 0 or res = 2 then
+        begin
+            g.occ[f] := kNrNobody;
+            g.occ[t] := id;
+            g.pos[id] := t;
+        end;
+        if foe >= 0 then if g.kind[foe] = kNrBox then
+        begin
+            g.winner := g.side;
+            g.stage := 'over;
+            return res;
+        end;
+        :EndTurn();
+        return res;
+    end,
+
+    // an Owl looks behind a neighbor's mask instead of moving
+    ApplyPeek: func(f, t)
+    begin
+        local g := self.g;
+        :Remember(f, t);
+        g.shown[g.occ[f]] := true;
+        g.peeked[g.occ[t]] := true;
+        :EndTurn();
+        nil;
+    end,
+
+    Has: func(house)
+    begin
+        if self.g.mode = 1 then return "House" && kNrHouses[house] && "has";
+        if house = 0 then return "You have";
+        return "The Newton has";
+    end,
+
+    // hand the turn to the other house and look for the end of the game
+    EndTurn: func()
+    begin
+        local g := self.g;
+        local mine, theirs;
+        g.side := 1 - g.side;
+        g.quiet := g.quiet + 1;
+        mine := :HasDancers(g.side);
+        theirs := :HasDancers(1 - g.side);
+        if not mine and not theirs then
+        begin
+            g.winner := 2;
+            g.why := "The last dancers have left the floor.";
+        end
+        else if not theirs then
+        begin
+            g.winner := g.side;
+            g.why := :Has(1 - g.side) && "nobody left who can walk.";
+        end
+        else if Length(:ListLegal(g.side)) = 0 then
+        begin
+            g.winner := 1 - g.side;
+            g.why := :Has(g.side) && "nobody left who can move.";
+        end
+        else if g.quiet >= kNrQuietLimit then
+        begin
+            g.winner := 2;
+            g.why := "A hundred turns without a duel. The ball is over.";
+        end;
+        if g.winner then g.stage := 'over;
+        nil;
+    end,
+
+    // ---------------- the computer player ----------------
+    //
+    // It never looks behind a mask it should not know.  It imagines ways
+    // the unknown masks could be dealt, tries its moves in each of them and
+    // plays the move that does best on average.  It thinks in short bursts
+    // between which the Newton can do other things, and by the clock: a
+    // slower Newton imagines fewer ways but takes no longer.
+    //
+    // wOcc, wPos, wKind   the imagined game
+    // wScore              its worth, good for Saffron
+
+    StartThinking: func(level, hint)
+    begin
+        local n;
+        :Unselect();
+        self.gToken := self.gToken + 1;
+        self.gThink := Clone({hint: hint, level: level, moves: :ListLegal(self.g.side), sums: nil,
+                              once: nil, at: 0, deals: 0, start: Ticks(), from: nil, charm: 0});
+        n := Length(self.gThink.moves);
+        self.gThink.sums := Array(n, 0);
+        self.gThink.once := Array(n, 0);
+        self.gPhase := 'think;
+        :Paint();
+        AddDelayedSend(self, 'ThinkOn, [self.gToken], 40);
+        nil;
+    end,
+
+    ThinkOn: func(token)
+    begin
+        local h := self.gThink;
+        local begun := Ticks();
+        local n;
+        if token <> self.gToken or not self.views or not h then return nil;
+        n := Length(h.moves);
+        while Ticks() - begun < 15 do
+        begin
+            if h.at = 0 then
+            begin
+                :Imagine(self.g.side);
+                h.from := nil;
+            end;
+            h.once[h.at] := :TryMove(h, h.moves[h.at]);
+            h.at := h.at + 1;
+            if h.at = n then
+            begin
+                // one lucky or terrible deal should not decide everything
+                for i := 0 to n - 1 do h.sums[i] := h.sums[i] + Max(-900, Min(900, h.once[i] - h.once[0]));
+                h.deals := h.deals + 1;
+                h.at := 0;
+                if h.deals >= kNrDeals[h.level] or Ticks() - h.start >= kNrThink[h.level] then return :Decide(h);
+            end;
+            // a deal that is cut short does not count, but one is needed
+            if h.deals > 0 and Ticks() - h.start >= kNrThink[h.level] then return :Decide(h);
+        end;
+        AddDelayedSend(self, 'ThinkOn, [token], 5);
+        nil;
+    end,
+
+    Decide: func(h)
+    begin
+        local wait;
+        self.gChosen := :BestOf(h);
+        // an answer that comes at once is hard to follow
+        wait := 40 - (Ticks() - h.start);
+        if wait > 0 then
+        begin
+            AddDelayedSend(self, 'Answer, [self.gToken], wait * 1000 div 60);
+            return nil;
+        end;
+        :Answer(self.gToken);
+    end,
+
+    Answer: func(token)
+    begin
+        local m := self.gChosen;
+        local h := self.gThink;
+        if token <> self.gToken or not self.views or not h then return nil;
+        if not h.hint then return :Play(m);
+        self.gThink := nil;
+        self.gPhase := 'play;
+        self.gHint := m;
+        self.gMsg := "How about this move?";
+        if m mod 2 = 1 then self.gMsg := "How about a peek with this Owl?";
+        :Paint();
+        nil;
+    end,
+
+    // the best move on average, with some second thoughts; counted in quarters
+    BestOf: func(h)
+    begin
+        local g := self.g;
+        local best := 0;
+        local top := nil;
+        local f, t, v, id;
+        for i := 0 to Length(h.moves) - 1 do
+        begin
+            f := h.moves[i] div 200;
+            t := h.moves[i] mod 200 div 2;
+            id := g.occ[f];
+            v := h.sums[i] * 4 div Max(1, h.deals) + Random(0, 12);
+            if g.occ[t] >= 0 then
+            begin
+                // the longer the floor stays quiet, the bolder the dancers
+                if not :Knows(g.side, g.occ[t]) then v := v + Min(360, g.quiet * 6);
+            end
+            else
+            begin
+                // no walking in circles
+                foreach x in g.trail do if x = id * 100 + t then v := v - 56;
+                // a leap gives the Hare away
+                if :Distance(f, t) = 2 and not g.shown[id] then v := v - 40;
+            end;
+            if not h.hint then v := v + Random(0, kNrWhim[h.level]);
+            if not top or v > top then
+            begin
+                top := v;
+                best := h.moves[i];
+            end;
+        end;
+        return best;
+    end,
+
+    // deal the masks that me cannot see to the figures that may wear them
+    Imagine: func(me)
+    begin
+        local g := self.g;
+        local foe := 1 - me;
+        local pool := Array(11, 0);
+        local open := Array(0, nil);
+        local list := Array(0, nil);
+        local wKind := Clone(g.kind);
+        local box := nil;
+        local weights, total, pick, many, r, id, w, num;
+        self.wOcc := Clone(g.occ);
+        self.wPos := Clone(g.pos);
+        self.wKind := wKind;
+        for i := foe * 24 to foe * 24 + 23 do
+            if g.pos[i] >= 0 and not g.shown[i] and not g.peeked[i] then
+            begin
+                pool[wKind[i]] := pool[wKind[i]] + 1;
+                wKind[i] := 0;
+                AddArraySlot(open, i);
+            end;
+        num := Length(open);
+        // first those that never move, likely near the back wall
+        for k := kNrBox to kNrTrap by -1 do
+            for n := 1 to pool[k] do
+            begin
+                total := 0;
+                weights := Array(num, 0);
+                for i := 0 to num - 1 do
+                begin
+                    id := open[i];
+                    if wKind[id] = 0 and not g.moved[id] then
+                    begin
+                        r := self.rowOf[g.pos[id]];
+                        if foe = 1 then r := 8 - r;
+                        w := 6 - r * 2;
+                        if k = kNrBox then if r = 0 then w := 14;
+                        if box then if :Distance(g.pos[id], box) = 1 then w := w * 3;
+                        weights[i] := w;
+                        total := total + w;
+                    end;
+                end;
+                if total > 0 then
+                begin
+                    pick := Random(0, total - 1);
+                    for i := 0 to num - 1 do
+                        if pick >= 0 then
+                        begin
+                            pick := pick - weights[i];
+                            if pick < 0 then
+                            begin
+                                wKind[open[i]] := k;
+                                if k = kNrBox then box := g.pos[open[i]];
+                            end;
+                        end;
+                end;
+            end;
+        // then the dancers, in random order
+        for k := kNrFox to kNrLion do for n := 1 to pool[k] do AddArraySlot(list, k);
+        many := Length(list);
+        foreach i in open do
+            if wKind[i] = 0 and many > 0 then
+            begin
+                pick := Random(0, many - 1);
+                wKind[i] := list[pick];
+                many := many - 1;
+                list[pick] := list[many];
+            end;
+        total := 0;
+        for i := 0 to 47 do
+            if g.pos[i] >= 0 then
+            begin
+                r := self.rowOf[g.pos[i]];
+                if i < 24 then total := total + kNrWorth[wKind[i]] + kNrStep[wKind[i]] * r
+                else total := total - kNrWorth[wKind[i]] - kNrStep[wKind[i]] * (8 - r);
+            end;
+        self.wScore := total;
+        nil;
+    end,
+
+    // what a move is worth to the house to play, in the imagined game
+    TryMove: func(h, m)
+    begin
+        local f := m div 200;
+        local t := m mod 200 div 2;
+        local me := self.g.side;
+        local depth := kNrDepth[h.level];
+        local id := self.wOcc[f];
+        local foe := self.wOcc[t];
+        local old := self.wScore;
+        local v;
+        if m mod 2 = 1 then
+            return 38 + :Secret(foe) * 6 div 10 - :Secret(id) - :Settle(1 - me, -20000, 20000, depth);
+        if foe >= 0 then if self.wKind[foe] = kNrBox then return 9500;
+        v := 0;
+        if foe < 0 then
+        begin
+            // moves of one figure follow each other, so keep what it leaves
+            if h.from <> f then
+            begin
+                h.from := f;
+                h.charm := :Charm(me, id, f);
+            end;
+            v := :Charm(me, id, t) - h.charm;
+        end;
+        :Imagined(me, f, t);
+        v := v - :Settle(1 - me, -20000, 20000, depth);
+        :Restore(id, foe, f, t, old);
+        return v;
+    end,
+
+    // what it costs a house when one of its masks comes off
+    Secret: func(id)
+    begin
+        if self.g.shown[id] or self.g.peeked[id] then return 0;
+        if self.wKind[id] >= kNrTrap then return 6;
+        return 6 + kNrWorth[self.wKind[id]] * 12 div 100;
+    end,
+
+    // move in the imagined game; the caller keeps what Restore needs
+    Imagined: func(me, f, t)
+    begin
+        local wOcc := self.wOcc;
+        local id := wOcc[f];
+        local foe := wOcc[t];
+        local k := self.wKind[id];
+        local s := 1 - me * 2;
+        local d, kd, res;
+        wOcc[f] := kNrNobody;
+        if foe < 0 then
+        begin
+            wOcc[t] := id;
+            self.wPos[id] := t;
+            self.wScore := self.wScore + kNrStep[k] * (self.rowOf[t] - self.rowOf[f]);
+            return nil;
+        end;
+        kd := self.wKind[foe];
+        res := :Outcome(k, kd, self.spot[f], self.spot[t]);
+        d := :Secret(foe) - :Secret(id);
+        if res > 0 then
+        begin
+            self.wPos[foe] := -1;
+            d := d + kNrWorth[kd];
+        end;
+        if res = 2 then
+        begin
+            wOcc[t] := id;
+            self.wPos[id] := t;
+        end
+        else
+        begin
+            if res = 1 then wOcc[t] := kNrNobody;
+            self.wPos[id] := -1;
+            d := d - kNrWorth[k];
+        end;
+        self.wScore := self.wScore + s * d;
+        nil;
+    end,
+
+    Restore: func(id, foe, f, t, old)
+    begin
+        self.wOcc[f] := id;
+        self.wPos[id] := f;
+        self.wOcc[t] := foe;
+        if foe >= 0 then self.wPos[foe] := t;
+        self.wScore := old;
+        nil;
+    end,
+
+    // The worth of the imagined game to me, who is to play and may go on
+    // duelling or leave it.  Looks at duels only.
+    Settle: func(me, alpha, beta, depth)
+    begin
+        local wOcc := self.wOcc;
+        local wPos := self.wPos;
+        local wKind := self.wKind;
+        local first := me * 24;
+        local low := 24 - first;
+        local high := low + 23;
+        local best := self.wScore;
+        local f, k, t, who, ns, os, v;
+        if me = 1 then best := -best;
+        if best >= beta or depth = 0 then return best;
+        if best > alpha then alpha := best;
+        for id := first to first + 23 do
+        begin
+            f := wPos[id];
+            if f >= 0 then
+            begin
+                k := wKind[id];
+                if k <= kNrLion then
+                begin
+                    ns := self.near[f];
+                    for j := 0 to Length(ns) - 1 do
+                    begin
+                        t := ns[j];
+                        who := wOcc[t];
+                        if who >= low and who <= high then
+                        begin
+                            v := :Challenge(me, id, who, f, t, alpha, beta, depth);
+                            if v > best then best := v;
+                            if v > alpha then alpha := v;
+                            if alpha >= beta then return best;
+                        end;
+                        if k = kNrHare and who <> kNrNobody then
+                        begin
+                            os := self.over[f];
+                            t := os[j];
+                            if t then
+                            begin
+                                who := wOcc[t];
+                                if who >= low and who <= high then
+                                begin
+                                    v := :Challenge(me, id, who, f, t, alpha, beta, depth);
+                                    if v > best then best := v;
+                                    if v > alpha then alpha := v;
+                                    if alpha >= beta then return best;
+                                end;
+                            end;
+                        end;
+                    end;
+                end;
+            end;
+        end;
+        return best;
+    end,
+
+    Challenge: func(me, id, foe, f, t, alpha, beta, depth)
+    begin
+        local old := self.wScore;
+        local v;
+        if self.wKind[foe] = kNrBox then return 9000 + depth;
+        :Imagined(me, f, t);
+        v := 0 - :Settle(1 - me, 0 - beta, 0 - alpha, depth - 1);
+        :Restore(id, foe, f, t, old);
+        return v;
+    end,
+
+    // How much a figure likes a square: close to rivals it can beat and to
+    // the music box, away from those who beat it
+    Charm: func(me, id, sq)
+    begin
+        local wPos := self.wPos;
+        local wKind := self.wKind;
+        local colOf := self.colOf;
+        local rowOf := self.rowOf;
+        local shown := self.g.shown;
+        local peeked := self.g.peeked;
+        local k := wKind[id];
+        local c := colOf[sq];
+        local r := rowOf[sq];
+        local sum := 0;
+        local at, kj, d, out, part;
+        for j := 24 - me * 24 to 47 - me * 24 do
+        begin
+            at := wPos[j];
+            if at >= 0 then
+            begin
+                kj := wKind[j];
+                d := Abs(c - colOf[at]) + Abs(r - rowOf[at]) + 1;
+                if kj = kNrBox then sum := sum + 900 div d
+                else if d < 10 then
+                begin
+                    part := 75;
+                    if shown[j] or peeked[j] then part := 300;
+                    out := :Outcome(k, kj, 0, self.spot[at]);
+                    if out = 2 then sum := sum + part * kNrWorth[kj] div (100 * d)
+                    else if out = 0 and d < 5 then sum := sum - part * kNrWorth[k] div (100 * d);
+                end;
+            end;
+        end;
+        return sum div 10;
+    end,
+
+    // ---------------- windows ----------------
+
+    ShowPages: func(title, pages)
+    begin
+        local slip;
+        if not self.views then return nil;
+        if self.gTextSlip then self.gTextSlip:Close();
+        self.gSlipTitle := title & "";
+        self.gPages := pages;
+        self.gPageNo := 0;
+        slip := BuildContext(kNrTextSlip);
+        slip.nrBase := self;
+        slip:Open();
+        self.gTextSlip := slip;
+        nil;
+    end,
+
+    PageButton: func()
+    begin
+        if self.gPageNo < Length(self.gPages) - 1 then return "Next";
+        return "OK";
+    end,
+
+    NextPage: func(btn)
+    begin
+        if self.gPageNo >= Length(self.gPages) - 1 then
+        begin
+            if self.gTextSlip then self.gTextSlip:Close();
+            return nil;
+        end;
+        self.gPageNo := self.gPageNo + 1;
+        if self.gPageView then SetValue(self.gPageView, 'text, self.gPages[self.gPageNo]);
+        SetValue(btn, 'text, :PageButton());
+    end,
+
+    ShowPrefs: func()
+    begin
+        local slip;
+        if self.gPrefsSlip then return nil;
+        slip := BuildContext(kNrPrefsSlip);
+        slip.nrBase := self;
+        slip:Open();
+        self.gPrefsSlip := slip;
+        nil;
+    end,
+
+    PrefsApply: func()
+    begin
+        if self.gSoundBox then self.gSoundOff := not self.gSoundBox.viewValue;
+        self.gSoundBox := nil;
+        :SavePrefs();
+    end,
+
+    // ---------------- saving ----------------
+
+    LoadPrefs: func()
+    begin
+        self.g := nil;
+        self.gScore := Array(6, 0);
+        self.gLineup := nil;
+        self.gFirst := 0;
+        self.gSoundOff := nil;
+        try SetRandomSeed(Ticks()); onexception |evt.ex| do nil;
+        try
+        begin
+            local prefs := GetAppPrefs(kAppSymbol, Clone({score: nil}));
+            if prefs.score then
+            begin
+                self.gScore := DeepClone(prefs.score);
+                self.gLineup := DeepClone(prefs.lineup);
+                self.gFirst := prefs.first;
+                self.gSoundOff := prefs.soundOff;
+                self.g := DeepClone(prefs.game);
+                self.gMsg := prefs.msg & "";
+            end;
+        end
+        onexception |evt.ex| do nil;
+    end,
+
+    SavePrefs: func()
+    begin
+        try
+        begin
+            local prefs := GetAppPrefs(kAppSymbol, Clone({score: nil}));
+            prefs.score := DeepClone(self.gScore);
+            prefs.lineup := DeepClone(self.gLineup);
+            prefs.first := self.gFirst;
+            prefs.soundOff := self.gSoundOff;
+            prefs.game := DeepClone(self.g);
+            prefs.msg := self.gMsg & "";
+            EntryChangeXmit(prefs, kAppSymbol);
+        end
+        onexception |evt.ex| do nil;
+        nil;
+    end
+});

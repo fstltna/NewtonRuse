@@ -1,0 +1,224 @@
+// =====================================================================
+//  NewtonRuse  -  NewtonScript source for NTK 1.6.x
+//  Target: MessagePad 2000/2100 (Newton OS 2.1), works in Einstein.
+//
+//  A masked ball of bluff and nerve; the Newton version of HollyRuse.
+//
+//  HOW TO BUILD: see README.md.  NewtonRuse.ns and NewtonRuse.f are
+//  put together from src/ by pkg/join.py; change the files in src/.
+//  The text file goes ABOVE the layout in the NTK project, and the
+//  layout's base view (a plain clView) gets this one-line afterScript:
+//
+//      foreach slot, val in kNrBase do thisView.(slot) := val;
+//
+//  Plain ASCII on purpose (NTK reads MacRoman text files).
+// =====================================================================
+
+// Version shown in About. Bumped with every change; see CHANGELOG.md.
+DefConst('kNrVersion, "1.0.0");
+
+DefConst('kNrFrameStyle, {penSize: 2, penPattern: vfBlack, fillPattern: vfWhite});
+DefConst('kNrDarkStyle,  {penSize: 1, penPattern: kRGB_Gray3, fillPattern: kRGB_Gray3});
+DefConst('kNrStageStyle, {penSize: 1, penPattern: kRGB_Gray8, fillPattern: kRGB_Gray8});
+DefConst('kNrPoolStyle,  {penSize: 1, penPattern: vfBlack, fillPattern: kRGB_Gray5});
+DefConst('kNrBlackStyle, {penSize: 1, penPattern: vfBlack, fillPattern: vfBlack});
+DefConst('kNrWhiteStyle, {penSize: 1, penPattern: vfBlack, fillPattern: vfWhite});
+DefConst('kNrLightStyle, {penSize: 1, penPattern: vfWhite, fillPattern: vfWhite});
+DefConst('kNrLineStyle,  {penSize: 1, penPattern: vfBlack});
+DefConst('kNrRingStyle,  {penSize: 3, penPattern: vfBlack, fillPattern: vfNone});
+DefConst('kNrInnerStyle, {penSize: 1, penPattern: vfWhite, fillPattern: vfNone});
+DefConst('kNrLastStyle,  {penSize: 2, penPattern: kRGB_Gray8, fillPattern: vfNone});
+DefConst('kNrThinStyle,  {penSize: 1, penPattern: kRGB_Gray8, fillPattern: vfWhite});
+
+// What stands on a square, apart from figure numbers
+DefConst('kNrNobody, -1);
+DefConst('kNrFountain, -2);
+
+// Masks; the number is also the strength in a duel
+DefConst('kNrFox, 1);
+DefConst('kNrHare, 2);
+DefConst('kNrOwl, 3);
+DefConst('kNrBear, 7);
+DefConst('kNrLion, 8);
+DefConst('kNrTrap, 9);
+DefConst('kNrBox, 10);
+
+DefConst('kNrQuietLimit, 100);
+
+DefConst('kNrCounts, [0, 2, 5, 2, 3, 3, 2, 1, 1, 4, 1]);
+DefConst('kNrMasks, ["Stranger", "Fox", "Hare", "Owl", "Ram", "Wolf", "Stag", "Bear", "Lion", "Trapdoor", "Music box"]);
+DefConst('kNrAbout, ["",
+    "Outwits the Lion and the Bear.",
+    "Leaps over one neighbor or fountain. Shuts trapdoors.",
+    "Can peek behind a neighbor's mask.",
+    "", "", "",
+    "Strong, but beware of the Fox.",
+    "The strongest, but beware of the Fox.",
+    "Never moves. Takes one visitor with it.",
+    "Never moves. Lose it and you lose the game."]);
+DefConst('kNrHouses, ["Saffron", "Juniper"]);
+DefConst('kNrLevels, ["Easy", "Medium", "Hard"]);
+DefConst('kNrGames, ["Easy", "Medium", "Hard", "Two players"]);
+
+// for the computer player: what a mask is worth, and a step forward
+DefConst('kNrWorth, [105, 105, 48, 85, 90, 130, 200, 300, 400, 55, 9000]);
+DefConst('kNrStep, [0, 0, 3, 2, 3, 3, 2, 2, 1, 0, 0]);
+// its thinking time in sixtieths of a second, how many ways of dealing the
+// masks it tries at most, and how many duels it follows
+DefConst('kNrThink, [60, 150, 420]);
+DefConst('kNrDeals, [2, 6, 60]);
+// (many deals help more than following duels further in a few of them)
+DefConst('kNrDepth, [1, 2, 2]);
+// how far whim may lead it, in quarter points
+DefConst('kNrWhim, [180, 60, 0]);
+// how far forward each mask (0: an empty place) likes to stand
+DefConst('kNrWish, [13, 4, 14, 9, 17, 15, 11, 9, 5]);
+
+DefConst('kNrHelpPages, [
+    "Find the rival music box, or leave the rivals nobody who can walk. Everybody wears a mask, and only you know your own figures.\n\nFirst tap two places to swap them, then tap Start. In the game tap a figure, then a marked square. A figure moves one square, never slanting.\n\nStep onto a rival to duel. Both masks come off for good, the higher number stays, and equal numbers both leave.",
+    "8 Lion, 7 Bear: both lose to the Fox.\n6 Stag, 5 Wolf, 4 Ram.\n3 Owl: can peek behind a neighbor's mask instead of moving. That unmasks the Owl.\n2 Hare: can leap over one neighbor or fountain. That unmasks it. Shuts trapdoors safely.\n1 Fox: beats the Lion and the Bear, whoever starts.\nTrapdoor: never moves, takes one visitor with it.\nMusic box: never moves. Lose it and you lose.",
+    "Whoever stands in a spotlight (a star) counts one stronger. Nobody can enter a fountain.\n\nAn eye marks your figures whose mask the rivals know.\n\nThe row below the floor counts the rivals: a black dot is one still there, a white dot one that has left. Tap a picture there, or any rival, to read about it.\n\nA hundred turns without a duel end the ball in a draw. The game is kept when you close NewtonRuse."
+]);
+
+DefConst('kNrAboutText,
+    "Version " & kNrVersion & "\nA masked ball of bluff and nerve.\n\n(C) 2026 - Marisa Giancarla\ninfo@newtoncity.org\nhttps://newtoncity.org");
+
+// ---------------------------------------------------------------------
+//  Child view templates
+// ---------------------------------------------------------------------
+
+DefConst('kNrText, {
+    _proto: protoStaticText,
+    text: "",
+    viewFont: ROM_fontSystem9,
+    viewJustify: vjLeftH,
+    boxKey: 'status,
+    viewSetupFormScript: func() self.viewBounds := nrBase:Layout().(self.boxKey),
+    viewSetupDoneScript: func() nrBase.views.(self.boxKey) := self
+});
+DefConst('kNrStatusView,  {_proto: kNrText, boxKey: 'status,
+    viewFont: ROM_fontSystem10Bold, viewJustify: vjCenterH + oneLineOnly});
+DefConst('kNrMessageView, {_proto: kNrText, boxKey: 'message});
+
+DefConst('kNrCanvas, {
+    viewClass: clView,
+    viewFlags: vVisible + vClickable,
+    viewFormat: vfNone,
+    boxKey: 'board,
+    viewSetupFormScript: func() self.viewBounds := nrBase:Layout().(self.boxKey),
+    viewSetupDoneScript: func() nrBase.views.(self.boxKey) := self,
+    viewDrawScript: func() nrBase:DrawCanvas(self, self.boxKey),
+    viewClickScript: func(unit)
+    begin
+        local b := self:GlobalBox();
+        nrBase:CanvasTap(self.boxKey, GetPoint(firstX, unit) - b.left, GetPoint(firstY, unit) - b.top);
+        true;
+    end
+});
+DefConst('kNrBoardView, {_proto: kNrCanvas, boxKey: 'board});
+DefConst('kNrTrayView,  {_proto: kNrCanvas, boxKey: 'tray});
+
+DefConst('kNrButton, {
+    _proto: protoTextButton,
+    text: "",
+    slot: 0,
+    cmd: nil,
+    viewSetupFormScript: func() self.viewBounds := nrBase:Layout().btns[self.slot],
+    viewSetupDoneScript: func() nrBase.views.(self.cmd) := self,
+    buttonClickScript: func() nrBase:Command(self.cmd, self)
+});
+DefConst('kNrBtn0, {_proto: kNrButton, slot: 0, cmd: 'newGame, text: "New"});
+DefConst('kNrBtn1, {_proto: kNrButton, slot: 1, cmd: 'left,    text: "Hint"});
+DefConst('kNrBtn2, {_proto: kNrButton, slot: 2, cmd: 'right,   text: "Start"});
+
+// The standard "i" button in the lower left corner
+DefConst('kNrInfoButton, {
+    _proto: protoInfoButton,
+    viewFlags: vVisible + vClickable,
+    viewJustify: vjCenterH + vjCenterV,
+    viewSetupFormScript: func()
+    begin
+        local vb, w, h, q;
+        inherited:?viewSetupFormScript();   // let the proto set up its icon
+        vb := self.viewBounds;
+        w := vb.right - vb.left;
+        h := vb.bottom - vb.top;
+        if w <= 0 or h <= 0 then
+        begin
+            w := 18;
+            h := 16;
+        end;
+        q := nrBase:Layout();
+        self.viewBounds := RelBounds(q.infoLeft, q.bottomTop + (16 - h) div 2, w, h);
+    end,
+    DoInfoAbout: func() nrBase:ShowPages("NewtonRuse", [kNrAboutText]),
+    DoInfoHelp: func() nrBase:ShowPages("How to play", kNrHelpPages),
+    DoInfoPrefs: func() nrBase:ShowPrefs()
+});
+
+DefConst('kNrCloseBox, {
+    _proto: protoCloseBox,
+    viewJustify: vjParentRightH + vjParentBottomV,
+    viewBounds: {left: -22, top: -24, right: -6, bottom: -6},
+    buttonClickScript: func() nrBase:Close()
+});
+
+DefConst('kNrTextSlip, {
+    _proto: protoFloatNGo,
+    viewJustify: vjParentCenterH + vjParentCenterV,
+    viewBounds: {left: 0, top: 0, right: 290, bottom: 250},
+    viewQuitScript: func()
+    begin
+        nrBase.gTextSlip := nil;
+        nrBase.gPageView := nil;
+        inherited:?viewQuitScript();
+    end,
+    stepChildren: [
+        {_proto: protoStaticText, text: "",
+         viewFont: ROM_fontSystem10Bold,
+         viewBounds: {left: 10, top: 8, right: 280, bottom: 24},
+         viewSetupFormScript: func() self.text := nrBase.gSlipTitle},
+        {_proto: protoStaticText, text: "",
+         viewFont: ROM_fontSystem9,
+         viewJustify: vjLeftH,
+         viewBounds: {left: 10, top: 28, right: 280, bottom: 222},
+         viewSetupFormScript: func() self.text := nrBase.gPages[0],
+         viewSetupDoneScript: func() nrBase.gPageView := self},
+        {_proto: protoTextButton, text: "OK",
+         viewBounds: {left: 10, top: 226, right: 60, bottom: 242},
+         viewSetupFormScript: func() self.text := nrBase:PageButton(),
+         buttonClickScript: func() nrBase:NextPage(self)}
+    ]
+});
+
+DefConst('kNrPrefsSlip, {
+    _proto: protoFloatNGo,
+    viewJustify: vjParentCenterH + vjParentCenterV,
+    viewBounds: {left: 0, top: 0, right: 200, bottom: 76},
+    viewQuitScript: func()
+    begin
+        nrBase:PrefsApply();
+        nrBase.gPrefsSlip := nil;
+        inherited:?viewQuitScript();
+    end,
+    stepChildren: [
+        {_proto: protoStaticText, text: "NewtonRuse preferences",
+         viewFont: ROM_fontSystem10Bold,
+         viewBounds: {left: 8, top: 6, right: 190, bottom: 20}},
+        {_proto: protoCheckBox, text: "Sound",
+         viewBounds: {left: 8, top: 26, right: 180, bottom: 42},
+         viewSetupFormScript: func()
+         begin
+             self.viewValue := not nrBase.gSoundOff;
+             inherited:?viewSetupFormScript();
+         end,
+         viewSetupDoneScript: func()
+         begin
+             inherited:?viewSetupDoneScript();
+             nrBase.gSoundBox := self;
+         end},
+        {_proto: protoTextButton, text: "OK",
+         viewBounds: {left: 8, top: 50, right: 48, bottom: 66},
+         buttonClickScript: func() if nrBase.gPrefsSlip then nrBase.gPrefsSlip:Close()}
+    ]
+});
